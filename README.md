@@ -4,7 +4,7 @@ A .NET console application that calculates optimal alchemy crafting paths for Ta
 
 ## Running Locally
 
-To run the application locally, you need to have the [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) installed.
+To run the application locally, you need to have the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) installed.
 
 1. Clone the repository:
    ```bash
