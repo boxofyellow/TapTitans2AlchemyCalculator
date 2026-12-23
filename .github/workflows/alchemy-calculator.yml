@@ -365,22 +365,22 @@ jobs:
 
               ## Inventory Data
               Ingredient,Quantity
-              Leaf,0
-              Petal,0
-              Berries,0
-              Water,0
-              Poison,0
-              Crystal,0
-              Mushroom,0
-              Flame,0
-              Power,0
-              Lightning,0
-              Essence,0
-              Scale,0
+              Shadow,0
               Beetle,0
+              Crystal,0
+              Lightning,0
+              Berries,0
+              Pepper,0
+              Water,0
+              Power,0
+              Poison,0
+              Essence,0
+              Leaf,0
+              Acorn,0
+              Scale,0
+              Flame,0
               Spirit,0
               Steel,0
-              Tooth,0
 
               Valid rewards include: Currency, Wildcards, Skill Points, Raid Cards, Pet Eggs, Hero Weapons, Crafting Shards, Perks, Fortune Weapons, Clan Scroll, Fortune Scroll, and various equipment types.`;
 
