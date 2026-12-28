@@ -284,69 +284,73 @@ var expansionOrder = ingredients.OrderByDescending(i => computeCreateCost(i).Sum
 // Determines whether the combined ingredient demand can be satisfied by the inventory, creating intermediate
 // ingredients as needed. Since each ingredient has a single creation recipe, it is always best to use an ingredient
 // already in the inventory before creating more of it, which makes this check exact and independent of crafting order.
-bool canSatisfy(Dictionary<string, int> demand)
+// Returns how much of each ingredient is left over afterwards, or null if the demand can't be satisfied.
+Dictionary<string, int>? computeRemaining(Dictionary<string, int> demand)
 {
     var needed = new Dictionary<string, int>(demand);
+    var remaining = new Dictionary<string, int>(inventory);
     foreach (var ingredient in expansionOrder)
     {
         var deficit = needed.GetValueOrDefault(ingredient, 0) - inventory[ingredient];
-        if (deficit <= 0)
+        if (deficit > 0)
         {
-            continue;
-        }
+            if (!creationRecipes.TryGetValue(ingredient, out var recipe))
+            {
+                return null;
+            }
 
-        if (!creationRecipes.TryGetValue(ingredient, out var recipe))
-        {
-            return false;
+            remaining[ingredient] += deficit;
+            needed[recipe.Ingredient1] = needed.GetValueOrDefault(recipe.Ingredient1, 0) + deficit;
+            needed[recipe.Ingredient2] = needed.GetValueOrDefault(recipe.Ingredient2, 0) + deficit;
         }
-
-        needed[recipe.Ingredient1] = needed.GetValueOrDefault(recipe.Ingredient1, 0) + deficit;
-        needed[recipe.Ingredient2] = needed.GetValueOrDefault(recipe.Ingredient2, 0) + deficit;
+        remaining[ingredient] -= needed.GetValueOrDefault(ingredient, 0);
     }
-    return true;
+    return remaining;
 }
 
-// Base ingredients available once everything in the inventory is broken down into its base ingredients.
-// Every craft consumes exactly its base cost, which gives an upper bound on what the remaining inventory can yield.
-var baseIngredients = ingredients.Where(i => !creationRecipes.ContainsKey(i)).ToList();
-var availableBase = baseIngredients.ToDictionary(b => b, _ => 0);
-var usedBase = baseIngredients.ToDictionary(b => b, _ => 0);
-foreach (var (ingredient, quantity) in inventory)
-{
-    foreach (var (baseIngredient, baseQuantity) in computeCreateCost(ingredient))
-    {
-        availableBase[baseIngredient] += quantity * baseQuantity;
-    }
-}
+var craftableIngredients = ingredients.Where(i => creationRecipes.ContainsKey(i)).ToList();
 
-// Upper bound on the reward obtainable from recipes at index >= startIndex using the remaining base ingredients.
-// This is the linear programming relaxation (fractional crafts allowed) solved with the simplex method.
-double rewardUpperBound(int startIndex)
+// Upper bound on the reward obtainable from recipes at index >= startIndex using the remaining inventory.
+// This is the linear programming relaxation (fractional crafts allowed) solved with the simplex method. It has a
+// variable for each target recipe and for each craftable ingredient (how many more to create), and a constraint for
+// each ingredient: what gets consumed can't exceed what remains plus what gets created. Unlike reducing everything to
+// base ingredients, this respects that ingredients already in the inventory can't be broken back down.
+double rewardUpperBound(int startIndex, Dictionary<string, int> remaining)
 {
-    var rows = baseIngredients.Count;
-    var columns = targetRecipes.Count - startIndex;
-    if (columns <= 0)
+    var rows = ingredients.Count;
+    var recipeColumns = targetRecipes.Count - startIndex;
+    if (recipeColumns <= 0)
     {
         return 0;
     }
+    var columns = recipeColumns + craftableIngredients.Count;
 
-    // Tableau with one row per base ingredient and a slack variable for each, plus the objective row
+    // Tableau with one row per ingredient and a slack variable for each, plus the objective row
     var width = columns + rows + 1;
     var tableau = new double[rows + 1, width];
     var basis = new int[rows];
+    var rowIndex = new Dictionary<string, int>();
     for (int r = 0; r < rows; r++)
     {
-        for (int c = 0; c < columns; c++)
-        {
-            tableau[r, c] = targetRecipes[startIndex + c].Cost.GetValueOrDefault(baseIngredients[r], 0);
-        }
+        rowIndex[ingredients[r]] = r;
         tableau[r, columns + r] = 1;
-        tableau[r, width - 1] = availableBase[baseIngredients[r]] - usedBase[baseIngredients[r]];
+        tableau[r, width - 1] = remaining[ingredients[r]];
         basis[r] = columns + r;
     }
-    for (int c = 0; c < columns; c++)
+    for (int c = 0; c < recipeColumns; c++)
     {
-        tableau[rows, c] = -targetRecipes[startIndex + c].Quantity;
+        var (ing1, ing2, quantity, _) = targetRecipes[startIndex + c];
+        tableau[rowIndex[ing1], c] += 1;
+        tableau[rowIndex[ing2], c] += 1;
+        tableau[rows, c] = -quantity;
+    }
+    for (int c = 0; c < craftableIngredients.Count; c++)
+    {
+        var created = craftableIngredients[c];
+        var (ing1, ing2) = creationRecipes[created];
+        tableau[rowIndex[ing1], recipeColumns + c] += 1;
+        tableau[rowIndex[ing2], recipeColumns + c] += 1;
+        tableau[rowIndex[created], recipeColumns + c] -= 1;
     }
 
     while (true)
@@ -421,7 +425,7 @@ var currentCounts = new int[targetRecipes.Count];
 var demand = new Dictionary<string, int>();
 long nodesExplored = 0;
 
-void search(int startIndex, int total, int used)
+void search(int startIndex, int total, int used, Dictionary<string, int> remaining)
 {
     nodesExplored++;
     if (total > bestTotal || (total == bestTotal && used < bestUsed))
@@ -433,7 +437,7 @@ void search(int startIndex, int total, int used)
 
     for (int k = startIndex; k < targetRecipes.Count; k++)
     {
-        var upperBound = total + (int)Math.Floor(rewardUpperBound(k) + 1e-6);
+        var upperBound = total + (int)Math.Floor(rewardUpperBound(k, remaining) + 1e-6);
         if (upperBound < bestTotal || (upperBound == bestTotal && used >= bestUsed))
         {
             // Recipes are only considered in index order, so later k values cannot do better either
@@ -444,23 +448,12 @@ void search(int startIndex, int total, int used)
         demand[ing1] = demand.GetValueOrDefault(ing1, 0) + 1;
         demand[ing2] = demand.GetValueOrDefault(ing2, 0) + 1;
 
-        if (canSatisfy(demand))
+        var childRemaining = computeRemaining(demand);
+        if (childRemaining != null)
         {
-            var costUsed = 0;
-            foreach (var (baseIngredient, baseQuantity) in cost)
-            {
-                usedBase[baseIngredient] += baseQuantity;
-                costUsed += baseQuantity;
-            }
             currentCounts[k]++;
-
-            search(k, total + quantity, used + costUsed);
-
+            search(k, total + quantity, used + cost.Sum(c => c.Value), childRemaining);
             currentCounts[k]--;
-            foreach (var (baseIngredient, baseQuantity) in cost)
-            {
-                usedBase[baseIngredient] -= baseQuantity;
-            }
         }
 
         demand[ing1]--;
@@ -468,7 +461,7 @@ void search(int startIndex, int total, int used)
     }
 }
 
-search(0, 0, 0);
+search(0, 0, 0, new Dictionary<string, int>(inventory));
 
 Console.WriteLine($"Explored {nodesExplored} combinations");
 Console.WriteLine($"Best combination yields {bestTotal} x {targetedReward}");
