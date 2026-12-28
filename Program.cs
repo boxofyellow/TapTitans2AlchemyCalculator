@@ -1,8 +1,45 @@
-﻿// Parse optional command line argument for targeted reward
+﻿// Parse optional command line arguments: the targeted reward and --timeout (e.g. 90s, 5m, 1h; a bare number is seconds)
 var targetedReward = "Wildcards";
-if (args.Length > 0)
+var searchTimeout = TimeSpan.FromMinutes(5);
+for (int i = 0; i < args.Length; i++)
 {
-    targetedReward = args[0];
+    if (args[i] == "--timeout")
+    {
+        if (i + 1 >= args.Length || !tryParseTimeout(args[i + 1], out searchTimeout))
+        {
+            Console.WriteLine("Invalid --timeout value, expected something like 90s, 5m or 1h");
+            Environment.Exit(1);
+        }
+        i++;
+    }
+    else
+    {
+        targetedReward = args[i];
+    }
+}
+
+static bool tryParseTimeout(string value, out TimeSpan timeout)
+{
+    timeout = TimeSpan.Zero;
+    var multiplier = 1.0;
+    if (value.EndsWith('h'))
+    {
+        multiplier = 3600;
+    }
+    else if (value.EndsWith('m'))
+    {
+        multiplier = 60;
+    }
+    if (multiplier != 1.0 || value.EndsWith('s'))
+    {
+        value = value[..^1];
+    }
+    if (!double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var amount) || amount <= 0)
+    {
+        return false;
+    }
+    timeout = TimeSpan.FromSeconds(amount * multiplier);
+    return true;
 }
 
 string[] recipeData = File.ReadAllLines("recipeData.csv");
@@ -424,6 +461,8 @@ var bestCounts = new int[targetRecipes.Count];
 var currentCounts = new int[targetRecipes.Count];
 var demand = new Dictionary<string, int>();
 long nodesExplored = 0;
+var searchStopwatch = System.Diagnostics.Stopwatch.StartNew();
+var searchTruncated = false;
 
 void search(int startIndex, int total, int used, Dictionary<string, int> remaining)
 {
@@ -437,6 +476,13 @@ void search(int startIndex, int total, int used, Dictionary<string, int> remaini
 
     for (int k = startIndex; k < targetRecipes.Count; k++)
     {
+        if (searchTruncated || searchStopwatch.Elapsed > searchTimeout)
+        {
+            // Out of time, keep the best combination found so far
+            searchTruncated = true;
+            return;
+        }
+
         var upperBound = total + (int)Math.Floor(rewardUpperBound(k, remaining) + 1e-6);
         if (upperBound < bestTotal || (upperBound == bestTotal && used >= bestUsed))
         {
@@ -463,7 +509,11 @@ void search(int startIndex, int total, int used, Dictionary<string, int> remaini
 
 search(0, 0, 0, new Dictionary<string, int>(inventory));
 
-Console.WriteLine($"Explored {nodesExplored} combinations");
+Console.WriteLine($"Explored {nodesExplored} combinations in {searchStopwatch.Elapsed.TotalSeconds:F1}s");
+if (searchTruncated)
+{
+    Console.WriteLine($"⚠️ Search stopped after reaching the {searchTimeout} timeout, the result may not be optimal");
+}
 Console.WriteLine($"Best combination yields {bestTotal} x {targetedReward}");
 
 // Turn the chosen recipes into concrete crafting steps
@@ -523,6 +573,13 @@ bool tryCraftIngredient(string ingredient, Dictionary<string, int> currentInvent
 // End search section
 Console.WriteLine();
 Console.WriteLine("</details>");
+
+if (searchTruncated)
+{
+    Console.WriteLine();
+    Console.WriteLine($"> ⚠️ **Search truncated:** the search stopped after reaching the {searchTimeout} timeout. This is the best plan found so far, but a better one may exist.");
+    Console.WriteLine();
+}
 
 // Start hidden section for Optimization Complete
 Console.WriteLine("<details>");

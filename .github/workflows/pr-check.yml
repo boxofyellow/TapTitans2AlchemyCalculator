@@ -7,6 +7,7 @@ on:
 jobs:
   run-calculator:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # No write permissions — untrusted code from forks runs here.
     permissions:
       contents: read
@@ -54,6 +55,7 @@ jobs:
 
   post-comment:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: run-calculator
     if: always()
     # Write token is safe here — no fork code runs in this job.

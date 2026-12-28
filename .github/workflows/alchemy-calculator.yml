@@ -9,6 +9,7 @@ on:
 jobs:
   notify-start:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Write permissions are safe here — no user-controlled code runs in this job.
     permissions:
       contents: read
@@ -76,6 +77,7 @@ jobs:
 
   run-calculator:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: notify-start
     # No write permissions — potentially untrusted code (e.g., from a fork PR head) runs here.
     permissions:
@@ -301,6 +303,7 @@ jobs:
 
   post-comment:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [notify-start, run-calculator]
     if: always() && contains(github.event.issue.labels.*.name, 'alchemy-calculator')
     # Write token is safe here — no user-controlled code runs in this job.
