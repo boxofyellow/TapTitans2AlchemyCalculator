@@ -453,8 +453,9 @@ Console.WriteLine("<details>");
 Console.WriteLine("<summary>🔍 SEARCH: Finding the best combination of recipes</summary>");
 Console.WriteLine();
 
-// Branch and bound search over multisets of target recipes (recipes are chosen in non-decreasing index order to
-// avoid revisiting permutations). Ties on reward are broken by consuming the fewest base ingredients.
+// Branch and bound search that decides, recipe by recipe, how many times to craft it (trying the largest count first).
+// Ties on reward are broken by consuming the fewest base ingredients among the combinations visited, but branches that
+// can at best tie the current reward are not explored.
 var bestTotal = 0;
 var bestUsed = 0;
 var bestCounts = new int[targetRecipes.Count];
@@ -464,7 +465,14 @@ long nodesExplored = 0;
 var searchStopwatch = System.Diagnostics.Stopwatch.StartNew();
 var searchTruncated = false;
 
-void search(int startIndex, int total, int used, Dictionary<string, int> remaining)
+// Rewards from recipes at index >= k always add up to a multiple of suffixGcd[k], so bounds can be rounded down to one
+var suffixGcd = new int[targetRecipes.Count + 1];
+for (int i = targetRecipes.Count - 1; i >= 0; i--)
+{
+    suffixGcd[i] = (int)System.Numerics.BigInteger.GreatestCommonDivisor(suffixGcd[i + 1], targetRecipes[i].Quantity);
+}
+
+void search(int k, int total, int used, Dictionary<string, int> remaining)
 {
     nodesExplored++;
     if (total > bestTotal || (total == bestTotal && used < bestUsed))
@@ -473,38 +481,53 @@ void search(int startIndex, int total, int used, Dictionary<string, int> remaini
         bestUsed = used;
         Array.Copy(currentCounts, bestCounts, currentCounts.Length);
     }
-
-    for (int k = startIndex; k < targetRecipes.Count; k++)
+    if (k >= targetRecipes.Count)
     {
-        if (searchTruncated || searchStopwatch.Elapsed > searchTimeout)
-        {
-            // Out of time, keep the best combination found so far
-            searchTruncated = true;
-            return;
-        }
+        return;
+    }
+    if (searchTruncated || searchStopwatch.Elapsed > searchTimeout)
+    {
+        // Out of time, keep the best combination found so far
+        searchTruncated = true;
+        return;
+    }
 
-        var upperBound = total + (int)Math.Floor(rewardUpperBound(k, remaining) + 1e-6);
-        if (upperBound < bestTotal || (upperBound == bestTotal && used >= bestUsed))
-        {
-            // Recipes are only considered in index order, so later k values cannot do better either
-            return;
-        }
+    var extra = (int)Math.Floor(rewardUpperBound(k, remaining) + 1e-6);
+    extra -= extra % suffixGcd[k];
+    if (total + extra <= bestTotal)
+    {
+        return;
+    }
 
-        var (ing1, ing2, quantity, cost) = targetRecipes[k];
+    // Find every count of this recipe that can be crafted on top of the current combination
+    var (ing1, ing2, quantity, cost) = targetRecipes[k];
+    var costUsed = cost.Sum(c => c.Value);
+    var remainingByCount = new List<Dictionary<string, int>> { remaining };
+    while (true)
+    {
         demand[ing1] = demand.GetValueOrDefault(ing1, 0) + 1;
         demand[ing2] = demand.GetValueOrDefault(ing2, 0) + 1;
-
-        var childRemaining = computeRemaining(demand);
-        if (childRemaining != null)
+        var next = computeRemaining(demand);
+        if (next == null)
         {
-            currentCounts[k]++;
-            search(k, total + quantity, used + cost.Sum(c => c.Value), childRemaining);
-            currentCounts[k]--;
+            demand[ing1]--;
+            demand[ing2]--;
+            break;
         }
-
-        demand[ing1]--;
-        demand[ing2]--;
+        remainingByCount.Add(next);
     }
+
+    for (int count = remainingByCount.Count - 1; count >= 0; count--)
+    {
+        currentCounts[k] = count;
+        search(k + 1, total + count * quantity, used + count * costUsed, remainingByCount[count]);
+        if (count > 0)
+        {
+            demand[ing1]--;
+            demand[ing2]--;
+        }
+    }
+    currentCounts[k] = 0;
 }
 
 search(0, 0, 0, new Dictionary<string, int>(inventory));
