@@ -277,31 +277,229 @@ var workingInventory = new Dictionary<string, int>(inventory);
 var totalRewards = 0;
 var craftingPlan = new List<(string Action, string Ingredient1, string Ingredient2, int Quantity, string Details)>();
 
-// Returns a complexity score for obtaining an ingredient given the current inventory.
-// Returns 0 if the ingredient cannot be obtained.
-// Returns the ingredients cost if currently in the inventory
-// Returns the maximum of its sub-ingredient scores if it must be crafted (lower than the
-//   inventory case so that recipes using inventory complex ingredients are prioritised).
-int scoreIngredient(string ingredient, Dictionary<string, int> currentInventory)
+// Every created ingredient costs strictly more base ingredients than either of its components, so ordering by
+// descending base cost guarantees an ingredient is processed before the ingredients used to create it.
+var expansionOrder = ingredients.OrderByDescending(i => computeCreateCost(i).Sum(c => c.Value)).ToList();
+
+// Determines whether the combined ingredient demand can be satisfied by the inventory, creating intermediate
+// ingredients as needed. Since each ingredient has a single creation recipe, it is always best to use an ingredient
+// already in the inventory before creating more of it, which makes this check exact and independent of crafting order.
+bool canSatisfy(Dictionary<string, int> demand)
 {
-    if (currentInventory.GetValueOrDefault(ingredient, 0) > 0)
+    var needed = new Dictionary<string, int>(demand);
+    foreach (var ingredient in expansionOrder)
     {
-        return computeCreateCost(ingredient).Sum(c => c.Value);
-    }
-
-    if (creationRecipes.TryGetValue(ingredient, out var recipe))
-    {
-        var (ing1, ing2) = recipe;
-        var cost1 = scoreIngredient(ing1, currentInventory);
-        var cost2 = scoreIngredient(ing2, currentInventory);
-        if (cost1 == 0 || cost2 == 0)
+        var deficit = needed.GetValueOrDefault(ingredient, 0) - inventory[ingredient];
+        if (deficit <= 0)
         {
-            return 0;
+            continue;
         }
-        return Math.Max(cost1, cost2);
+
+        if (!creationRecipes.TryGetValue(ingredient, out var recipe))
+        {
+            return false;
+        }
+
+        needed[recipe.Ingredient1] = needed.GetValueOrDefault(recipe.Ingredient1, 0) + deficit;
+        needed[recipe.Ingredient2] = needed.GetValueOrDefault(recipe.Ingredient2, 0) + deficit;
+    }
+    return true;
+}
+
+// Base ingredients available once everything in the inventory is broken down into its base ingredients.
+// Every craft consumes exactly its base cost, which gives an upper bound on what the remaining inventory can yield.
+var baseIngredients = ingredients.Where(i => !creationRecipes.ContainsKey(i)).ToList();
+var availableBase = baseIngredients.ToDictionary(b => b, _ => 0);
+var usedBase = baseIngredients.ToDictionary(b => b, _ => 0);
+foreach (var (ingredient, quantity) in inventory)
+{
+    foreach (var (baseIngredient, baseQuantity) in computeCreateCost(ingredient))
+    {
+        availableBase[baseIngredient] += quantity * baseQuantity;
+    }
+}
+
+// Upper bound on the reward obtainable from recipes at index >= startIndex using the remaining base ingredients.
+// This is the linear programming relaxation (fractional crafts allowed) solved with the simplex method.
+double rewardUpperBound(int startIndex)
+{
+    var rows = baseIngredients.Count;
+    var columns = targetRecipes.Count - startIndex;
+    if (columns <= 0)
+    {
+        return 0;
     }
 
-    return 0;
+    // Tableau with one row per base ingredient and a slack variable for each, plus the objective row
+    var width = columns + rows + 1;
+    var tableau = new double[rows + 1, width];
+    var basis = new int[rows];
+    for (int r = 0; r < rows; r++)
+    {
+        for (int c = 0; c < columns; c++)
+        {
+            tableau[r, c] = targetRecipes[startIndex + c].Cost.GetValueOrDefault(baseIngredients[r], 0);
+        }
+        tableau[r, columns + r] = 1;
+        tableau[r, width - 1] = availableBase[baseIngredients[r]] - usedBase[baseIngredients[r]];
+        basis[r] = columns + r;
+    }
+    for (int c = 0; c < columns; c++)
+    {
+        tableau[rows, c] = -targetRecipes[startIndex + c].Quantity;
+    }
+
+    while (true)
+    {
+        // Bland's rule (lowest index) avoids cycling
+        var pivotColumn = -1;
+        for (int c = 0; c < width - 1; c++)
+        {
+            if (tableau[rows, c] < -1e-9)
+            {
+                pivotColumn = c;
+                break;
+            }
+        }
+        if (pivotColumn < 0)
+        {
+            return tableau[rows, width - 1];
+        }
+
+        var pivotRow = -1;
+        var bestRatio = double.PositiveInfinity;
+        for (int r = 0; r < rows; r++)
+        {
+            if (tableau[r, pivotColumn] > 1e-9)
+            {
+                var ratio = tableau[r, width - 1] / tableau[r, pivotColumn];
+                if (ratio < bestRatio - 1e-12 || (Math.Abs(ratio - bestRatio) <= 1e-12 && basis[r] < basis[pivotRow]))
+                {
+                    bestRatio = ratio;
+                    pivotRow = r;
+                }
+            }
+        }
+        if (pivotRow < 0)
+        {
+            // Unbounded, can't happen since every recipe consumes base ingredients
+            return double.PositiveInfinity;
+        }
+
+        var pivot = tableau[pivotRow, pivotColumn];
+        for (int c = 0; c < width; c++)
+        {
+            tableau[pivotRow, c] /= pivot;
+        }
+        for (int r = 0; r <= rows; r++)
+        {
+            if (r == pivotRow || tableau[r, pivotColumn] == 0)
+            {
+                continue;
+            }
+            var factor = tableau[r, pivotColumn];
+            for (int c = 0; c < width; c++)
+            {
+                tableau[r, c] -= factor * tableau[pivotRow, c];
+            }
+        }
+        basis[pivotRow] = pivotColumn;
+    }
+}
+
+// Start hidden section for the search
+Console.WriteLine("<details>");
+Console.WriteLine("<summary>🔍 SEARCH: Finding the best combination of recipes</summary>");
+Console.WriteLine();
+
+// Branch and bound search over multisets of target recipes (recipes are chosen in non-decreasing index order to
+// avoid revisiting permutations). Ties on reward are broken by consuming the fewest base ingredients.
+var bestTotal = 0;
+var bestUsed = 0;
+var bestCounts = new int[targetRecipes.Count];
+var currentCounts = new int[targetRecipes.Count];
+var demand = new Dictionary<string, int>();
+long nodesExplored = 0;
+
+void search(int startIndex, int total, int used)
+{
+    nodesExplored++;
+    if (total > bestTotal || (total == bestTotal && used < bestUsed))
+    {
+        bestTotal = total;
+        bestUsed = used;
+        Array.Copy(currentCounts, bestCounts, currentCounts.Length);
+    }
+
+    for (int k = startIndex; k < targetRecipes.Count; k++)
+    {
+        var upperBound = total + (int)Math.Floor(rewardUpperBound(k) + 1e-6);
+        if (upperBound < bestTotal || (upperBound == bestTotal && used >= bestUsed))
+        {
+            // Recipes are only considered in index order, so later k values cannot do better either
+            return;
+        }
+
+        var (ing1, ing2, quantity, cost) = targetRecipes[k];
+        demand[ing1] = demand.GetValueOrDefault(ing1, 0) + 1;
+        demand[ing2] = demand.GetValueOrDefault(ing2, 0) + 1;
+
+        if (canSatisfy(demand))
+        {
+            var costUsed = 0;
+            foreach (var (baseIngredient, baseQuantity) in cost)
+            {
+                usedBase[baseIngredient] += baseQuantity;
+                costUsed += baseQuantity;
+            }
+            currentCounts[k]++;
+
+            search(k, total + quantity, used + costUsed);
+
+            currentCounts[k]--;
+            foreach (var (baseIngredient, baseQuantity) in cost)
+            {
+                usedBase[baseIngredient] -= baseQuantity;
+            }
+        }
+
+        demand[ing1]--;
+        demand[ing2]--;
+    }
+}
+
+search(0, 0, 0);
+
+Console.WriteLine($"Explored {nodesExplored} combinations");
+Console.WriteLine($"Best combination yields {bestTotal} x {targetedReward}");
+
+// Turn the chosen recipes into concrete crafting steps
+for (int k = 0; k < targetRecipes.Count; k++)
+{
+    var (ing1, ing2, quantity, _) = targetRecipes[k];
+    for (int n = 0; n < bestCounts[k]; n++)
+    {
+        var steps = new List<(string Action, string Ingredient1, string Ingredient2, string Result)>();
+        if (!tryCraftIngredient(ing1, workingInventory, steps) || !tryCraftIngredient(ing2, workingInventory, steps))
+        {
+            Console.WriteLine($"Failed to craft ({ing1}, {ing2}) from the chosen combination!");
+            Environment.Exit(1);
+        }
+
+        foreach (var (action, i1, i2, result) in steps)
+        {
+            craftingPlan.Add((Action: action, Ingredient1: i1, Ingredient2: i2, Quantity: 1, Details: $"Creating {result}"));
+        }
+
+        craftingPlan.Add((Action: "CRAFT", Ingredient1: ing1, Ingredient2: ing2, Quantity: quantity, Details: $"Yielding {quantity} x {targetedReward}"));
+        totalRewards += quantity;
+
+        Console.WriteLine($"Crafted ({ing1}, {ing2}) => {quantity} x {targetedReward}");
+        if (steps.Count > 0)
+        {
+            Console.WriteLine($"  Required creating: {string.Join(", ", steps.Select(s => s.Result))}");
+        }
+    }
 }
 
 // Helper function to craft an ingredient (recursively if needed)
@@ -312,7 +510,7 @@ bool tryCraftIngredient(string ingredient, Dictionary<string, int> currentInvent
         currentInventory[ingredient]--;
         return true;
     }
-    
+
     if (!creationRecipes.TryGetValue(ingredient, out var recipe))
     {
         return false;
@@ -325,132 +523,11 @@ bool tryCraftIngredient(string ingredient, Dictionary<string, int> currentInvent
         steps.Add((Action: "CREATE", Ingredient1: ing1, Ingredient2: ing2, Result: ingredient));
         return true;
     }
-    
+
     return false;
 }
 
-// Start hidden section for Phase 1
-Console.WriteLine("<details>");
-Console.WriteLine("<summary>⚗️ PHASE 1: Using existing complex ingredients</summary>");
-Console.WriteLine();
-
-// Phase 1: Prioritize using complex ingredients to minimize waste.
-// Each iteration, score every recipe and pick the one with the highest combined score.
-// A score >= 2 on at least one ingredient means it is a complex ingredient (that we have in our inventory).
-while (true)
-{
-    (string Ingredient1, string Ingredient2, int Quantity, Dictionary<string, int> Cost)? bestRecipe = null;
-    int bestScore = 0;
-
-    foreach (var recipe in targetRecipes)
-    {
-        var score1 = scoreIngredient(recipe.Ingredient1, workingInventory);
-        var score2 = scoreIngredient(recipe.Ingredient2, workingInventory);
-
-        // Both ingredients must be obtainable and at least one must be complex (score >= 2)
-        if (score1 == 0 || score2 == 0 || Math.Max(score1, score2) < 2)
-        {
-            continue;
-        }
-
-        var totalScore = score1 + score2;
-        if (totalScore > bestScore)
-        {
-            bestScore = totalScore;
-            bestRecipe = recipe;
-        }
-    }
-
-    if (bestRecipe == null)
-    {
-        break;
-    }
-
-    var steps = new List<(string Action, string Ingredient1, string Ingredient2, string Result)>();
-    var testInventory = new Dictionary<string, int>(workingInventory);
-
-    if (tryCraftIngredient(bestRecipe.Value.Ingredient1, testInventory, steps) &&
-        tryCraftIngredient(bestRecipe.Value.Ingredient2, testInventory, steps))
-    {
-        workingInventory = testInventory;
-
-        foreach (var (action, i1, i2, result) in steps)
-        {
-            craftingPlan.Add((Action: action, Ingredient1: i1, Ingredient2: i2, Quantity: 1, Details: $"Creating {result}"));
-        }
-
-        craftingPlan.Add((Action: "CRAFT", Ingredient1: bestRecipe.Value.Ingredient1, Ingredient2: bestRecipe.Value.Ingredient2,
-            Quantity: bestRecipe.Value.Quantity, Details: $"Yielding {bestRecipe.Value.Quantity} x {targetedReward}"));
-        totalRewards += bestRecipe.Value.Quantity;
-
-        Console.WriteLine($"Crafted ({bestRecipe.Value.Ingredient1}, {bestRecipe.Value.Ingredient2}) => {bestRecipe.Value.Quantity} x {targetedReward}");
-        if (steps.Count > 0)
-        {
-            Console.WriteLine($"  Required creating: {string.Join(", ", steps.Select(s => s.Result))}");
-        }
-    }
-    else
-    {
-        break;
-    }
-}
-
-Console.WriteLine($"\nPhase 1 complete. Total rewards so far: {totalRewards}");
-Console.WriteLine($"Remaining inventory: {string.Join(", ", workingInventory.Where(kv => kv.Value > 0).Select(kv => $"{kv.Value} x {kv.Key}"))}");
-
-// End Phase 1 section
-Console.WriteLine();
-Console.WriteLine("</details>");
-
-// Start hidden section for Phase 2
-Console.WriteLine("<details>");
-Console.WriteLine("<summary>⚗️ PHASE 2: Using remaining base ingredients</summary>");
-Console.WriteLine();
-
-// Phase 2: Use base ingredients efficiently
-foreach (var (ing1, ing2, quantity, cost) in targetRecipes)
-{
-    while (true)
-    {
-        var steps = new List<(string Action, string Ingredient1, string Ingredient2, string Result)>();
-        var testInventory = new Dictionary<string, int>(workingInventory);
-        
-        if (tryCraftIngredient(ing1, testInventory, steps) && tryCraftIngredient(ing2, testInventory, steps))
-        {
-            // Apply the crafting
-            workingInventory = testInventory;
-            
-            // Log intermediate crafting steps
-            foreach (var (action, i1, i2, result) in steps)
-            {
-                if (action == "CREATE")
-                {
-                    craftingPlan.Add((Action: action, Ingredient1: i1, Ingredient2: i2, Quantity: 1, Details: $"Creating {result}"));
-                }
-            }
-            
-            // Log the recipe execution
-            craftingPlan.Add((Action: "CRAFT", Ingredient1: ing1, Ingredient2: ing2, Quantity: quantity, Details: $"Yielding {quantity} x {targetedReward}"));
-            totalRewards += quantity;
-            
-            Console.WriteLine($"Crafted ({ing1}, {ing2}) => {quantity} x {targetedReward}");
-            if (steps.Count > 0)
-            {
-                var createdIngredients = steps.Where(s => s.Action == "CREATE").Select(s => s.Result);
-                if (createdIngredients.Any())
-                {
-                    Console.WriteLine($"  Required creating: {string.Join(", ", createdIngredients)}");
-                }
-            }
-        }
-        else
-        {
-            break;
-        }
-    }
-}
-
-// End Phase 2 section
+// End search section
 Console.WriteLine();
 Console.WriteLine("</details>");
 
