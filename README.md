@@ -22,6 +22,11 @@ To run the application locally, you need to have the [.NET 10 SDK](https://dotne
    dotnet run Wildcards
    ```
 
+   The search stops after 5 minutes by default and reports the best plan found so far, noting that the search was truncated. Use `--timeout` to change this (for example `90s`, `10m` or `1h`):
+   ```bash
+   dotnet run Wildcards --timeout 10m
+   ```
+
 The application reads recipe data from `recipeData.csv` and inventory data from `inventoryData.csv` to calculate the optimal crafting plan.
 
 ## Using the Issue Template
